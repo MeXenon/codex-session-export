@@ -109,6 +109,18 @@ Decompression uses `compression.zstd` from the standard library, which needs
 python -m pip install backports.zstd
 ```
 
+Paginated history may refer to a page ID in the rollout filename while the
+session metadata keeps the original session ID. Both formats are supported.
+If a file's byte positions have shifted, the exporter only accepts a checkpoint
+when indexed turn identities and an exact turn boundary in
+`thread_history_1.sqlite` confirm the same shift. Otherwise the export fails
+instead of guessing the history boundary. Keep the database with the session
+files when moving or restoring affected archives.
+When an older fork or continuation refers to the root ID rather than a page
+ID, a shorter root page must also agree with its recorded projection before
+the exporter can safely select a later page. If that evidence is unavailable,
+the exporter reports an unresolved history rather than guessing.
+
 Nothing is installed automatically. Without a decompressor, compressed logs are
 reported with an error that names the missing dependency instead of silently
 disappearing, and the remaining sessions stay usable.

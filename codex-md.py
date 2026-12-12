@@ -660,6 +660,17 @@ class SessionReadError(RuntimeError):
     """A session log could not be read."""
 
 
+class HistoryBoundaryError(ValueError):
+    """A page did not end at the expected ordinal and byte position."""
+
+    def __init__(self, path, expected, actual):
+        self.path = path
+        self.expected = expected
+        self.actual = actual
+        super().__init__(f"History boundary does not match {path.name}: "
+                         f"expected ordinal/bytes {expected}, got {actual}")
+
+
 def is_compressed_session_path(path) -> bool:
     """True when the path points at a Zstandard-compressed session log."""
     return str(path).lower().endswith(ZST_SUFFIX)
@@ -807,10 +818,18 @@ def open_session_bytes(filepath):
         raise SessionReadError(f"Failed to decompress '{Path(filepath).name}': {exc}") from exc
 
 
-def _read_rollout_entries(path: Path, limit=None) -> List[Dict]:
-    """Read an entire rollout or a checkpointed prefix in *decompressed bytes*."""
+def _read_rollout_entries(path: Path, limit=None, timestamp_only=False):
+    """Read a rollout or checkpointed prefix in decompressed bytes.
+
+    Scans can request only the maximum timestamp to avoid retaining the log.
+    """
     entries = []
+    last_entry = None
+    max_timestamp = ''
     ordinal = offset = 0
+    offsets = {}
+    indexed_starts = {}
+    boundary_entry = None
     with open_session_bytes(path) as fp:
         for line_num, line in enumerate(fp):
             if line_num == 0 and limit is not None:
@@ -821,20 +840,96 @@ def _read_rollout_entries(path: Path, limit=None) -> List[Dict]:
                         ordinal = base.get('end_ordinal_exclusive', 0)
                 except (ValueError, AttributeError):
                     pass
-            if limit is not None and offset >= limit[1]:
+                if type(ordinal) is not int or ordinal < 0:
+                    raise ValueError(f"Invalid inherited history ordinal in {path.name}")
+            if limit is not None and ordinal >= limit[0]:
+                try:
+                    boundary_entry = json.loads(line.decode('utf-8', errors='replace'))
+                except json.JSONDecodeError:
+                    pass
                 break
+            if limit is not None:
+                offsets[ordinal] = offset
             ordinal += 1
             offset += len(line)
             try:
-                entries.append(json.loads(line.decode('utf-8', errors='replace')))
+                entry = json.loads(line.decode('utf-8', errors='replace'))
+                if not isinstance(entry, dict):
+                    raise ValueError(f"Invalid non-object rollout entry in {path.name}")
+                last_entry = entry
+                if timestamp_only:
+                    timestamp = entry.get('timestamp', '')
+                    if not isinstance(timestamp, str):
+                        raise ValueError(f"Invalid rollout timestamp in {path.name}")
+                    max_timestamp = max(max_timestamp, timestamp)
+                else:
+                    entries.append(entry)
+                if limit is not None and entry.get('type') == 'event_msg':
+                    payload = entry.get('payload', {})
+                    if isinstance(payload, dict) and payload.get('type') == 'task_started':
+                        indexed_starts[ordinal - 1] = payload.get('turn_id')
             except json.JSONDecodeError:
                 continue
-    if limit is not None and (ordinal, offset) != limit:
-        raise ValueError(
-            f"History boundary does not match {path.name}: "
-            f"expected ordinal/bytes {limit}, got {(ordinal, offset)}"
+    if limit is not None:
+        offsets[ordinal] = offset
+        if isinstance(boundary_entry, dict) and boundary_entry.get('type') == 'event_msg':
+            payload = boundary_entry.get('payload', {})
+            if isinstance(payload, dict) and payload.get('type') == 'task_started':
+                indexed_starts[ordinal] = payload.get('turn_id')
+    if limit is not None and (ordinal, offset) != limit and not (
+        ordinal == limit[0] and _projection_confirms_shift(
+            path, offsets, indexed_starts, last_entry, limit
         )
-    return entries
+    ):
+        raise HistoryBoundaryError(path, limit, (ordinal, offset))
+    return max_timestamp if timestamp_only else entries
+
+
+def _projection_confirms_shift(path: Path, offsets: Dict[int, int], starts: Dict[int, str],
+                               last_entry, limit) -> bool:
+    """Validate a shifted checkpoint against indexed turn identities and boundaries.
+
+    Some rollout byte offsets differ from their current file positions. Never
+    Require two consistent indexed starts and an exact indexed turn boundary
+    whose turn ID matches the record at the checkpoint.
+    """
+    shift = offsets.get(limit[0], limit[1]) - limit[1]
+    if not shift or not offsets:
+        return False
+    thread_id = _rollout_session_id(path)
+    database = _codex_home_for_rollout(path) / 'thread_history_1.sqlite'
+    if not thread_id or not database.exists():
+        return False
+    try:
+        connection = sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)
+        try:
+            rows = connection.execute(
+                'SELECT turn_id, rollout_ordinal, rollout_byte_offset, '
+                'rollout_end_ordinal, rollout_end_byte_offset FROM thread_turns '
+                'WHERE thread_id = ? AND rollout_byte_offset IS NOT NULL '
+                'AND rollout_ordinal >= ? AND rollout_ordinal <= ?',
+                (thread_id, min(offsets), max(offsets)),
+            ).fetchall()
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        return False
+    if len({row[1] for row in rows}) < 2 or not all(
+        ordinal in offsets and offsets[ordinal] - recorded == shift
+        and isinstance(turn_id, str) and turn_id and starts.get(ordinal) == turn_id
+        for turn_id, ordinal, recorded, _, _ in rows
+    ):
+        return False
+    at_start = any(ordinal == limit[0] and recorded == limit[1]
+                   for _, ordinal, recorded, _, _ in rows)
+    payload = last_entry.get('payload', {}) if isinstance(last_entry, dict) else {}
+    at_end = (isinstance(last_entry, dict) and isinstance(payload, dict)
+              and last_entry.get('type') == 'event_msg'
+              and payload.get('type') in ('task_complete', 'turn_aborted')
+              and any(end_ordinal == limit[0] - 1 and end_offset == limit[1]
+                      and payload.get('turn_id') == turn_id
+                      for turn_id, _, _, end_ordinal, end_offset in rows))
+    return at_start or at_end
 
 def _history_projection_limit(home: Path, thread_id: str):
     database = home / 'thread_history_1.sqlite'
@@ -854,66 +949,142 @@ def _history_projection_limit(home: Path, thread_id: str):
     except sqlite3.Error:
         return None
 
-def load_rollout_history(path: Path, seen=None, limit=None):
+def _scan_rollout_summary(path: Path, cache):
+    key = path.resolve()
+    if key not in cache['summaries']:
+        cache['summaries'][key] = read_session_summary(path)[0] or {}
+    return cache['summaries'][key]
+
+
+def _scan_rollout_limit(path: Path, limit, cache):
+    """Validate once per scan without retaining large parsed histories."""
+    key = (path.resolve(), limit)
+    if key not in cache['limits']:
+        cache['limits'][key] = _read_rollout_entries(path, limit, timestamp_only=True)
+    return cache['limits'][key]
+
+
+def load_rollout_history(path: Path, seen=None, limit=None, scan_cache=None):
     """Resolve paginated history before parsing or applying an export scope."""
     seen = set() if seen is None else seen
     resolved = path.resolve()
     if resolved in seen:
         raise ValueError(f"Circular history reference: {path.name}")
     seen.add(resolved)
-    entries = _read_rollout_entries(path, limit)
-    meta = next((r.get('payload', {}) for r in entries if r.get('type') == 'session_meta'), {})
+    if scan_cache is None:
+        entries = _read_rollout_entries(path, limit)
+        meta = next((r.get('payload', {}) for r in entries if r.get('type') == 'session_meta'), {})
+    else:
+        _scan_rollout_limit(path, limit, scan_cache)
+        entries = []
+        meta = _scan_rollout_summary(path, scan_cache)
     history_base = meta.get('history_base')
     if not isinstance(history_base, dict):
         return entries, [path]
 
     thread_id = history_base.get('thread_id')
+    if not isinstance(meta.get('timestamp', ''), str):
+        raise ValueError(f"Invalid rollout timestamp in {path.name}")
     if not isinstance(thread_id, str) or not ROLLOUT_ID_RE.fullmatch(thread_id):
         raise ValueError(f"Invalid history_base thread ID in {path.name}")
     boundary = (history_base.get('end_ordinal_exclusive'), history_base.get('end_byte_offset'))
-    if not all(isinstance(value, int) and value >= 0 for value in boundary):
+    if not all(type(value) is int and value >= 0 for value in boundary):
         raise ValueError(f"Invalid history_base boundary in {path.name}")
     home = _codex_home_for_rollout(path)
     candidates = []
+    unknown_exact = False
     for folder in ('sessions', 'archived_sessions'):
         folder_path = home / folder
-        matching = list(folder_path.rglob(f'*{thread_id}*.jsonl'))
-        matching += list(folder_path.rglob(f'*{thread_id}*.jsonl.zst'))
+        match_key = (folder_path, thread_id)
+        if scan_cache is not None and match_key in scan_cache['matches']:
+            matching = scan_cache['matches'][match_key]
+        elif scan_cache is not None:
+            if folder_path not in scan_cache['indices']:
+                index = {}
+                paths = list(folder_path.rglob('*.jsonl')) + list(folder_path.rglob('*.jsonl.zst'))
+                for item in paths:
+                    for identifier in set(ROLLOUT_ID_RE.findall(item.name)):
+                        index.setdefault(identifier, []).append(item)
+                scan_cache['indices'][folder_path] = index
+            matching = scan_cache['indices'][folder_path].get(thread_id, [])
+            scan_cache['matches'][match_key] = matching
+        else:
+            matching = list(folder_path.rglob(f'*{thread_id}*.jsonl'))
+            matching += list(folder_path.rglob(f'*{thread_id}*.jsonl.zst'))
+            matching = [item for item in matching if thread_id in item.name]
         for candidate in preferred_session_paths(matching):
             if candidate.resolve() in seen:
                 continue
+            is_exact = session_log_stem(candidate).endswith(thread_id)
             try:
-                candidate_meta, _, _ = read_session_summary(candidate)
+                candidate_meta = (_scan_rollout_summary(candidate, scan_cache)
+                                  if scan_cache is not None else read_session_summary(candidate)[0])
             except SessionReadError:
+                unknown_exact = unknown_exact or is_exact
                 continue
-            if not candidate_meta or candidate_meta.get('id') != thread_id:
+            if not isinstance(candidate_meta, dict) or not candidate_meta:
+                unknown_exact = unknown_exact or is_exact
+                continue
+            if not (
+                candidate_meta.get('id') == thread_id
+                or is_exact
+            ):
                 continue
             timestamp = candidate_meta.get('timestamp', '')
+            if not isinstance(timestamp, str):
+                unknown_exact = unknown_exact or is_exact
+                continue
             if timestamp >= meta.get('timestamp', ''):
                 continue
-            candidates.append((timestamp, candidate))
+            candidates.append((timestamp, candidate, candidate_meta))
     if not candidates:
         raise ValueError(f"Missing base history for {path.name} (thread {thread_id})")
 
     # Same-thread continuations can follow turns projected after the checkpoint.
     # Forks retain their explicit checkpoint instead.
-    projection = _history_projection_limit(home, thread_id) if meta.get('id') == thread_id else None
     failures = []
-    for _, candidate in sorted(candidates, reverse=True):
-        selected_limit = boundary
-        if projection and projection[0] >= boundary[0] and projection[1] >= boundary[1]:
+    # Older continuations and forks may reference the root ID even when the
+    # base is a later page. Validate all candidates and reject ambiguity.
+    groups = [candidates]
+    for group in groups:
+        matches = []
+        for _, candidate, candidate_meta in sorted(group, key=lambda item: (item[0], item[1]), reverse=True):
+            current_id = meta.get('id')
+            same_thread = (isinstance(current_id, str) and bool(current_id)
+                           and current_id == candidate_meta.get('id'))
+            projection = _history_projection_limit(home, thread_id) if same_thread else None
+            selected_limit = boundary
+            if projection and projection[0] >= boundary[0] and projection[1] >= boundary[1]:
+                try:
+                    if scan_cache is not None:
+                        projected_ok = _scan_rollout_limit(candidate, projection, scan_cache) <= meta.get('timestamp', '')
+                    else:
+                        projected = _read_rollout_entries(candidate, projection)
+                        projected_ok = all(r.get('timestamp', '') <= meta.get('timestamp', '') for r in projected)
+                    if projected_ok:
+                        selected_limit = projection
+                except ValueError:
+                    pass
             try:
-                projected = _read_rollout_entries(candidate, projection)
-                if all(r.get('timestamp', '') <= meta.get('timestamp', '') for r in projected):
-                    selected_limit = projection
-            except ValueError:
-                pass
-        try:
-            base_entries, sources = load_rollout_history(candidate, seen.copy(), selected_limit)
-        except ValueError as error:
-            failures.append(str(error))
-            continue
-        return base_entries + entries, sources + [path]
+                base_entries, sources = load_rollout_history(candidate, seen.copy(), selected_limit, scan_cache)
+            except ValueError as error:
+                if session_log_stem(candidate).endswith(thread_id):
+                    short_page = (isinstance(error, HistoryBoundaryError)
+                                  and error.path.resolve() == candidate.resolve()
+                                  and error.actual[0] < error.expected[0]
+                                  and _history_projection_limit(home, thread_id) == error.actual)
+                    unknown_exact = unknown_exact or not short_page
+                failures.append(str(error))
+                continue
+            matches.append((base_entries, sources))
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous base history for {path.name} (thread {thread_id})")
+        if matches:
+            if unknown_exact:
+                raise ValueError(f"Cannot resolve history boundary for {path.name}: "
+                                 f"unverified exact base (thread {thread_id})")
+            base_entries, sources = matches[0]
+            return base_entries + entries, sources + [path]
     raise ValueError(f"Cannot resolve history boundary for {path.name}\n" + '\n'.join(failures))
 
 def _is_context_message(text: str) -> bool:
@@ -948,6 +1119,11 @@ def _message_text_from_entry(entry: Dict, role_name: str) -> str:
     ptype = payload.get('type')
     if etype == 'event_msg' and ptype == f'{role_name}_message':
         return _text_from_message_content(payload.get('message', ''))
+    if etype == 'event_msg' and ptype == 'item_completed':
+        item = payload.get('item', {})
+        item_type = {'user': 'UserMessage', 'assistant': 'AgentMessage'}.get(role_name)
+        if isinstance(item, dict) and item_type and item.get('type') == item_type:
+            return _text_from_message_content(item.get('content') or item.get('text', ''))
     if etype == 'response_item' and ptype == 'message' and payload.get('role') == role_name:
         return _text_from_message_content(payload.get('content', []))
     return ""
@@ -1100,16 +1276,23 @@ class SessionParser:
         self._canonical_dynamic_output_ids: Set[str] = set()
         self._load()
 
-    def _append_dialog_message(self, msg_type: str, ts: str, content: str):
+    def _append_dialog_message(self, msg_type: str, ts: str, content: str, msg_id=None):
         content = _text_from_message_content(content)
         if not content:
             return
         if self.data:
             last = self.data[-1]
-            if last.get('type') == msg_type and last.get('content') == content:
+            different_agent_ids = (msg_type == 'agent_message' and msg_id
+                                   and last.get('_dialog_id')
+                                   and str(msg_id) != last['_dialog_id'])
+            if (last.get('type') == msg_type and last.get('content') == content
+                    and not different_agent_ids):
+                if msg_type == 'agent_message' and msg_id and not last.get('_dialog_id'):
+                    last['_dialog_id'] = str(msg_id)
                 return
         self.data.append({
             'type': msg_type, 'timestamp': ts, 'content': content,
+            '_dialog_id': str(msg_id) if msg_id else '',
             '_turn_start': msg_type == 'user_message' and not self._inside_task
                            and not _is_context_message(content),
         })
@@ -1122,6 +1305,7 @@ class SessionParser:
         for line_num, entry in enumerate(entries):
             self._process_entry(entry, line_num)
 
+        self._dedupe_item_dialog_fallbacks()
         self._dedupe_code_mode_terminal_fallbacks()
         self._dedupe_patch_fallbacks()
         self._dedupe_mcp_fallbacks()
@@ -1142,6 +1326,43 @@ class SessionParser:
                         break
         if not title_found and self.metadata.get('id'):
             self.title = f"System Session {self.metadata['id'][:8]}"
+
+    def _dedupe_item_dialog_fallbacks(self):
+        """Pair local item mirrors without collapsing independent messages."""
+        keep = [True] * len(self.data)
+        by_id = {}
+        for index, item in enumerate(self.data):
+            if item.get('type') in ('user_message', 'agent_message') and item.get('_dialog_id'):
+                key = (item['type'], item['content'], item['_dialog_id'])
+                by_id.setdefault(key, [[], []])[bool(item.get('_item_dialog_fallback'))].append(index)
+        for ordinary, fallbacks in by_id.values():
+            for original, fallback in zip(ordinary, fallbacks):
+                keep[max(original, fallback)] = False
+        previous = None
+        for index, item in enumerate(self.data):
+            if not keep[index]:
+                continue
+            kind = item.get('type')
+            if kind in ('user_message', 'agent_message'):
+                if previous is not None:
+                    other = self.data[previous]
+                    different_agent_ids = (kind == 'agent_message' and other.get('_dialog_id')
+                                           and item.get('_dialog_id')
+                                           and other['_dialog_id'] != item['_dialog_id'])
+                    if (other.get('type') == kind and other.get('content') == item.get('content')
+                            and not different_agent_ids
+                            and bool(other.get('_item_dialog_fallback')) != bool(item.get('_item_dialog_fallback'))):
+                        keep[index] = False
+                        previous = None
+                        continue
+                previous = index
+            elif kind not in ('turn_context', 'token_count') and not (
+                kind == 'session_event' and item.get('event') == 'item_completed'
+            ):
+                previous = None
+        self.data = [item for index, item in enumerate(self.data) if keep[index]]
+        for item in self.data:
+            item.pop('_dialog_id', None)
 
     def _append_command_execution(self, ts: str, item: Dict):
         command = _command_execution_command(item)
@@ -1413,6 +1634,14 @@ class SessionParser:
         # 7 ─ Canonical current command execution record
         if etype == 'event_msg' and ptype == 'item_completed':
             idata = payload.get('item', {})
+            if isinstance(idata, dict) and idata.get('type') in ('UserMessage', 'AgentMessage'):
+                msg_type = 'user_message' if idata['type'] == 'UserMessage' else 'agent_message'
+                before = len(self.data)
+                self._append_dialog_message(msg_type, ts, idata.get('content') or idata.get('text', ''),
+                                            idata.get('id'))
+                if len(self.data) > before:
+                    self.data[-1]['_item_dialog_fallback'] = True
+                return
             if isinstance(idata, dict) and idata.get('type') == 'CommandExecution':
                 self._append_command_execution(ts, idata)
                 return
@@ -1743,13 +1972,13 @@ class SessionParser:
 
             # 10i ─ Raw assistant / user messages. Some logs have no event_msg mirror.
             if ptype == 'agent_message':
-                self._append_dialog_message('agent_message', ts, payload.get('content', []))
+                self._append_dialog_message('agent_message', ts, payload.get('content', []), payload.get('id'))
                 return
             if ptype == 'message' and role == 'assistant':
-                self._append_dialog_message('agent_message', ts, payload.get('content', []))
+                self._append_dialog_message('agent_message', ts, payload.get('content', []), payload.get('id'))
                 return
             if ptype == 'message' and role == 'user':
-                self._append_dialog_message('user_message', ts, payload.get('content', []))
+                self._append_dialog_message('user_message', ts, payload.get('content', []), payload.get('id'))
                 return
 
             if ptype in ('compaction', 'context_compaction', 'compaction_trigger',
@@ -2594,18 +2823,29 @@ def scan_sessions() -> List[SessionRecord]:
             index = parent[index]
         return index
 
+    scanned_by_path = {record.path.resolve(): index
+                       for index, (record, _, _) in enumerate(scanned)}
+    scan_cache = {
+        'summaries': {record.path.resolve(): meta for record, meta, _ in scanned},
+        'matches': {},
+        'indices': {},
+        'limits': {},
+    }
     for index, (record, meta, timestamp) in enumerate(scanned):
         base = meta.get('history_base')
-        if not isinstance(base, dict) or base.get('thread_id') != meta.get('id'):
+        if (not isinstance(base, dict) or not isinstance(base.get('thread_id'), str)
+                or not ROLLOUT_ID_RE.fullmatch(base['thread_id'])
+                or not isinstance(meta.get('id'), str) or not meta['id']):
             continue
-        candidate_indices = [
-            j for j, (prior, prior_meta, prior_ts) in enumerate(scanned)
-            if j != index and prior_meta.get('id') == base['thread_id']
-            and prior_ts < timestamp
-        ]
-        if candidate_indices:
-            best = max(candidate_indices, key=lambda j: (scanned[j][2], scanned[j][0].mtime))
-            parent[find(index)] = find(best)
+        try:
+            _, sources = load_rollout_history(record.path, scan_cache=scan_cache)
+        except (ValueError, SessionReadError, OSError):
+            continue
+        if len(sources) < 2:
+            continue
+        previous = scanned_by_path.get(sources[-2].resolve())
+        if previous is not None and scanned[previous][1].get('id') == meta['id']:
+            parent[find(index)] = find(previous)
 
     grouped = {}
     for index, (record, meta, timestamp) in enumerate(scanned):
