@@ -6,6 +6,7 @@ uv run --no-project --with backports.zstd python -m unittest discover -v
 import contextlib
 import importlib.util
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,6 +26,7 @@ exporter = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(exporter)
 THREAD = '11111111-1111-4111-8111-111111111111'
 FORK = '22222222-2222-4222-8222-222222222222'
+PAGE = '33333333-3333-4333-8333-333333333333'
 
 
 def row(kind, payload, ts):
@@ -85,10 +87,75 @@ class CombinedHistoryCompressionTests(unittest.TestCase):
         md = parser.to_markdown()
         for needle in ('alpha', 'beta', 'Reply to alpha', 'Reply to beta'):
             self.assertEqual(md.count(needle if needle.startswith('Reply to') else 'Reply to '+needle), 1)
+        with patch.object(exporter, 'SESSIONS_DIR', self.sessions), \
+                patch.object(exporter, '_read_rollout_entries', wraps=exporter._read_rollout_entries) as reads:
+            records = exporter.scan_sessions()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].path, tail)
+        calls = [(call.args[0], call.args[1]) for call in reads.call_args_list]
+        self.assertEqual(len(calls), len(set(calls)))
+
+    def test_paginated_id_differs_from_root_session_id(self):
+        first = [meta(THREAD, '2026-01-01')] + turns('first', '2026-01-01')
+        root = self.rollout(f'rollout-first-{THREAD}.jsonl.zst', first, True)
+        second = [meta(THREAD, '2026-01-02', boundary(first, THREAD))]
+        second += turns('second', '2026-01-02')
+        page = self.rollout(f'rollout-second-{THREAD}_{FORK}.jsonl.zst', second, True)
+        tail = self.rollout(f'rollout-third-{THREAD}_{PAGE}.jsonl', [
+            meta(THREAD, '2026-01-03', boundary(second, FORK)),
+            *turns('third', '2026-01-03'),
+        ])
+        parser = exporter.SessionParser(tail)
+        self.assertEqual(parser.source_paths, [root, page, tail])
+        self.assertEqual(parser.get_turn_count(), 3)
+        for name in ('first', 'second', 'third'):
+            self.assertEqual(parser.to_markdown().count('Reply to ' + name), 1)
         with patch.object(exporter, 'SESSIONS_DIR', self.sessions):
             records = exporter.scan_sessions()
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0].path, tail)
+
+    def test_shifted_checkpoint_requires_consistent_indexed_turns(self):
+        original = [meta(THREAD, '2026-01-01')]
+        original += turns('first', '2026-01-01') + turns('second', '2026-01-01')
+        for start, turn_id in ((1, 'turn-1'), (5, 'turn-2')):
+            original[start]['payload']['turn_id'] = turn_id
+            original[start + 3]['payload']['turn_id'] = turn_id
+        checkpoint = boundary(original, THREAD)
+        altered = [dict(original[0], extra='12345'), *original[1:]]
+        # Change only the header; the database records offsets from before it changed.
+        shift = len(as_bytes(altered)) - len(as_bytes(original))
+        base = self.rollout(f'rollout-base-{THREAD}.jsonl.zst', altered, True)
+        with contextlib.closing(sqlite3.connect(self.root / 'thread_history_1.sqlite')) as db:
+            with db:
+                db.execute('CREATE TABLE thread_turns '
+                           '(thread_id TEXT, turn_id TEXT, rollout_ordinal INTEGER, '
+                           'rollout_byte_offset INTEGER, rollout_end_ordinal INTEGER, '
+                           'rollout_end_byte_offset INTEGER)')
+                db.executemany('INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?, ?)', [
+                    (THREAD, 'turn-1', 1, len(as_bytes(original[:1])), 4, len(as_bytes(original[:5]))),
+                    (THREAD, 'turn-2', 5, len(as_bytes(original[:5])), 8, len(as_bytes(original))),
+                ])
+        self.assertGreater(shift, 0)
+        limit = (checkpoint['end_ordinal_exclusive'], checkpoint['end_byte_offset'])
+        self.assertEqual(exporter._read_rollout_entries(base, limit), altered)
+        self.assertEqual(exporter._read_rollout_entries(base, limit, timestamp_only=True),
+                         max(item.get('timestamp', '') for item in altered))
+        self.assertEqual(exporter._read_rollout_entries(base, (5, len(as_bytes(original[:5])))), altered[:5])
+        with self.assertRaisesRegex(ValueError, 'History boundary does not match'):
+            exporter._read_rollout_entries(base, (limit[0], limit[1] - 1))
+        injected = dict(altered[-1], payload=dict(altered[-1]['payload'], type='task_completX'))
+        self.assertEqual(len(as_bytes([injected])), len(as_bytes([altered[-1]])))
+        base.write_bytes(zstd.compress(as_bytes(altered[:-1] + [injected, altered[-1]])))
+        with self.assertRaisesRegex(ValueError, 'History boundary does not match'):
+            exporter._read_rollout_entries(base, limit)
+        base.write_bytes(zstd.compress(as_bytes(altered)))
+        with contextlib.closing(sqlite3.connect(self.root / 'thread_history_1.sqlite')) as db:
+            with db:
+                db.execute('UPDATE thread_turns SET rollout_byte_offset = rollout_byte_offset + 1 '
+                           'WHERE rollout_ordinal = 5')
+        with self.assertRaisesRegex(ValueError, 'History boundary does not match'):
+            exporter._read_rollout_entries(base, limit)
 
     def test_plain_base_and_compressed_fork_respects_checkpoint(self):
         a = [meta(THREAD, '2026-01-01')] + turns('included', '2026-01-01')
