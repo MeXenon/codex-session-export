@@ -243,5 +243,12 @@ class MarkdownFenceTests(unittest.TestCase):
                 self.assertIn(f'`````text\n{text}\n`````\n', parser.to_markdown())
 
 
+class FilenameTests(unittest.TestCase):
+    def test_combining_marks_are_kept_but_emoji_selectors_are_not(self):
+        self.assertEqual(exporter.clean_filename('বাংলা নথি ঠিক করো'), 'বাংলা-নথি-ঠিক-করো')
+        self.assertEqual(exporter.clean_filename('हिन्दी दस्तावेज़'), 'हिन्दी-दस्तावेज़')
+        self.assertEqual(exporter.clean_filename('\u2764\ufe0f fix'), 'fix')
+
+
 if __name__ == '__main__':
     unittest.main()

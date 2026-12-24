@@ -22,6 +22,7 @@ import glob
 import re
 import ast
 import sqlite3
+import unicodedata
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -523,7 +524,8 @@ FILTER_PRESETS = [
 def clean_filename(text: str) -> str:
     text = re.sub(r'<[^>]+>', '', text)
     text = re.sub(r'[*_`]', '', text)
-    text = re.sub(r'[^\w\s-]', '', text).strip().lower()
+    # \w leaves out combining marks, which carry the vowels in Bangla, Hindi and others.
+    text = re.sub(r'[^\w\s-]', lambda m: m[0] if unicodedata.category(m[0]) in ('Mn', 'Mc') and not '\ufe00' <= m[0] <= '\ufe0f' else '', text).strip().lower()
     text = re.sub(r'[-\s]+', '-', text)
     return text[:60] if text else "untitled-session"
 
