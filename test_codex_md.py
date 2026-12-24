@@ -228,5 +228,27 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(settings[1:], (False, 0, 0, 0, 0, 0))
 
 
+class MarkdownFenceTests(unittest.TestCase):
+    def test_backticks_inside_a_block_do_not_close_it(self):
+        text = '````md\n```bash\nnpm i\n```\n````'
+        fields = {
+            'terminal_cmd': 'arguments', 'terminal_output': 'output', 'custom_tool_call': 'content',
+            'custom_tool_output': 'content', 'system_message': 'content',
+        }
+        parser = exporter.SessionParser.__new__(exporter.SessionParser)
+        parser.title, parser.metadata = 't', {}
+        for kind, field in fields.items():
+            with self.subTest(kind):
+                parser.data = [{'type': kind, field: text}]
+                self.assertIn(f'`````text\n{text}\n`````\n', parser.to_markdown())
+
+
+class FilenameTests(unittest.TestCase):
+    def test_combining_marks_are_kept_but_emoji_selectors_are_not(self):
+        self.assertEqual(exporter.clean_filename('বাংলা নথি ঠিক করো'), 'বাংলা-নথি-ঠিক-করো')
+        self.assertEqual(exporter.clean_filename('हिन्दी दस्तावेज़'), 'हिन्दी-दस्तावेज़')
+        self.assertEqual(exporter.clean_filename('\u2764\ufe0f fix'), 'fix')
+
+
 if __name__ == '__main__':
     unittest.main()
