@@ -527,6 +527,11 @@ def clean_filename(text: str) -> str:
     text = re.sub(r'[-\s]+', '-', text)
     return text[:60] if text else "untitled-session"
 
+def fenced(text: str, lang: str = 'text') -> str:
+    """Wrap text in a code fence longer than any backtick run inside it (CommonMark)."""
+    fence = '`' * max((len(run) + 1 for run in re.findall('`{3,}', text)), default=3)
+    return f"{fence}{lang}\n{text}\n{fence}"
+
 def trim_chat_content(content: str) -> str:
     content = content.replace('\r\n', '\n').replace('\r', '\n')
     content = re.sub(
@@ -1983,7 +1988,7 @@ class SessionParser:
                     lang = "text"
                 emoji_map = {'terminal_cmd': '💻', 'mcp_tool': '🔌', 'other_tool': '🧩'}
                 em = emoji_map.get(itype, '🛠️')
-                md.append(f"### {em} Tool: `{name}`\n\n```{lang}\n{args}\n```\n")
+                md.append(f"### {em} Tool: `{name}`\n\n{fenced(args, lang)}\n")
 
             elif itype in ('terminal_output', 'mcp_tool_output', 'other_tool_output'):
                 out = item.get('output', '')
@@ -1991,16 +1996,16 @@ class SessionParser:
                 elif not isinstance(out, str): out = str(out)
                 out = _cap_text(out)
                 if out.strip():
-                    md.append(f"**Output:**\n\n```text\n{out}\n```\n")
+                    md.append(f"**Output:**\n\n{fenced(out)}\n")
 
             elif itype == 'custom_tool_call':
                 name = item.get('name', 'custom_tool')
-                md.append(f"### 🔧 Custom Tool: `{name}`\n\n```text\n{content}\n```\n")
+                md.append(f"### 🔧 Custom Tool: `{name}`\n\n{fenced(content)}\n")
 
             elif itype == 'custom_tool_output':
                 out = _cap_text(content)
                 if out.strip():
-                    md.append(f"**Custom Tool Output:**\n\n```text\n{out}\n```\n")
+                    md.append(f"**Custom Tool Output:**\n\n{fenced(out)}\n")
 
             elif itype == 'web_search':
                 md.append(f"> 🔍 **Web Search**\n")
@@ -2015,7 +2020,7 @@ class SessionParser:
                 md.append(f"> 📌 **{content}**\n")
 
             elif itype == 'system_message':
-                md.append(f"### ⚙️ System Message\n\n```text\n{content}\n```\n")
+                md.append(f"### ⚙️ System Message\n\n{fenced(content)}\n")
 
             elif itype == 'git_snapshot':
                 md.append(f"> 📸 **Git Snapshot:** {content}\n")

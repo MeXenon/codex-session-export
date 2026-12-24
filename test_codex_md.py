@@ -228,5 +228,20 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(settings[1:], (False, 0, 0, 0, 0, 0))
 
 
+class MarkdownFenceTests(unittest.TestCase):
+    def test_backticks_inside_a_block_do_not_close_it(self):
+        text = '````md\n```bash\nnpm i\n```\n````'
+        fields = {
+            'terminal_cmd': 'arguments', 'terminal_output': 'output', 'custom_tool_call': 'content',
+            'custom_tool_output': 'content', 'system_message': 'content',
+        }
+        parser = exporter.SessionParser.__new__(exporter.SessionParser)
+        parser.title, parser.metadata = 't', {}
+        for kind, field in fields.items():
+            with self.subTest(kind):
+                parser.data = [{'type': kind, field: text}]
+                self.assertIn(f'`````text\n{text}\n`````\n', parser.to_markdown())
+
+
 if __name__ == '__main__':
     unittest.main()
